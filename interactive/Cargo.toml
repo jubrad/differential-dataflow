@@ -30,3 +30,7 @@ diagnostics = { path = "../diagnostics" }
 [features]
 chunk-paging = ["dep:tempfile", "dep:bytemuck", "dep:crc32fast"]
 default = ["timely/getopts"]
+
+[[example]]
+name = "paging_scale"
+required-features = ["chunk-paging"]

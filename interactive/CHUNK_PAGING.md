@@ -2,6 +2,8 @@
 
 An arrangement can outlive the operation that built it by hours. A worker should be able to release an idle chunk's columns while the trace still owns the chunk. The experiment uses Differential's existing [seal hook](../differential-dataflow/src/trace/chunk/mod.rs) and Corgi's frame codec. It changes neither the language nor the kernels.
 
+**[Scaling results and reproduction commands](bench/paging/README.md)** cover sparse joins, memory budgets, input order and frame sizes.
+
 ## Where paging fits
 
 The [DDIR backend](src/backend/corgi.rs) stores a `TraceChunk` in each arrangement. Sorting and consolidation still produce ordinary `CorgiChunk` values. Once the packer settles a chunk, the worker can spill it as one immutable unit. Sealing here avoids paging temporary runs that the packer is about to combine or split.
@@ -38,9 +40,17 @@ With the feature off, the trace stores the original `CorgiChunk`. With the featu
 ## Ownership and failure
 
 - The [trace handle](src/runtime/chunk/paging.rs) retains the row count. Clones and length checks never read scratch. The worker releases its oldest resident payloads when their combined encoded size exceeds the budget. Oversized chunks bypass the queue.
-- A pin returns an ordinary `CorgiChunk`. Its reference count protects the key and value columns, optional hash lane, timestamp lanes and signed 64-bit differences while the heap borrows them. Overlapping readers share the same reload. A spilled chunk keeps only a weak reference after a read.
-- A merge pins the two front chunks and delegates to the resident implementation. Compaction produces fresh outputs. A shared image remains immutable. The last trace handle removes the temporary file, even if a reader still holds a pin.
-- Scratch uses one temporary file per evicted chunk. Sizes and a CRC stay with the in-memory handle. Reads validate the file size, CRC, Corgi frames and row counts. Explicit `pin` and `seal` return I/O errors. Differential's infallible callbacks currently panic on failure. Treat that worker as failed. Scratch is disposable and cannot restore a process.
+- A pin returns an ordinary `CorgiChunk`. Its reference count protects the key and value columns, optional hash lane, timestamp lanes and signed 64-bit differences while the heap borrows them. Overlapping full pins can share a reload. Selective reads decode their own frames. A spilled chunk keeps only a weak reference after a read.
+- When the two front chunks on disk have strictly disjoint identifier ranges, a merge forwards the earlier handle. Overlapping ranges use the resident merge. A shared image remains immutable. The last trace handle removes the temporary file, even if a reader still holds a pin.
+- Scratch uses one temporary file per evicted chunk. The handle stores frame offsets, sizes, identifier bounds and a CRC per frame. A read checks the file size and validates every frame it touches, including its CRC and row counts. Explicit `pin` and `seal` return I/O errors. Differential's infallible callbacks currently panic on failure. Treat that worker as failed. Scratch is disposable and cannot restore a process.
+
+## Sparse joins and compaction
+
+Each file holds independently readable frames. The pager estimates rows per frame from the mean encoded row size. The default target is 16 KiB. Use `Pager::with_frame_bytes` to change it. A large individual value can exceed the target.
+
+A join borrows the smaller input's sorted identifier lanes. On the larger side, it skips any frame whose inclusive identifier range cannot contain a match. A repeated identifier can span many frames. Hash collisions remain candidates until the ordinary join compares actual keys. The selection stays fixed across iterator yields so saved row offsets remain valid even if another chunk spills.
+
+For an evicted run with strictly increasing identifiers, advancing time cannot reorder rows or consolidate two values of a key. Once the next chunk proves the boundary disjoint, the trace can record the advance on its own handle and apply it to the frames it reads. The last chunk waits until the next boundary or the end of input. For product times, advancing joins each time with the coordinate-wise meet of the frontier. Successive advances compose by joining these lower bounds. Older handles continue to see their original times. Equal boundaries and repeated identifiers take the ordinary advance path.
 
 ## Reproduce
 
@@ -56,18 +66,10 @@ The [bitemporal test](tests/bitemporal.rs) checks four exports against an indepe
 
 The [probe experiment](tests/chunk_paging.rs) joins 64 changing keys against 262,144 stable keys for 12 epochs. Timing starts after feeding and sealing the dimension. It includes the subsequent worker steps, 12 snapshot reads, result checks and trims. Each configuration runs once to warm up and nine more times in rotating order.
 
-The table reports the range of medians across four local Apple Silicon release runs based on upstream `master-next` at `032192c0`. Each time covers all 12 epochs. The feature was compiled in for all three settings.
-
-| Sealed payload budget | Time | Peak logical scratch | Writes | Reloads |
-|---|---:|---:|---:|---:|
-| No pager installed | 1.88–1.94 ms | 0 | 0 | 0 |
-| 64 MiB | 1.59–1.76 ms | 0 | 0 | 0 |
-| 1 MiB | 8.02–10.64 ms | 8 MiB + 64 bytes | 1 | 12 |
-
-The 1 MiB run reloaded the dimension once per epoch. Join search and gather share a pin, and an exhausted window needs no further reads. The sub-millisecond difference between the in-memory cases is too small to infer a general speedup. This is a focused probe test with a warm filesystem cache.
+The [larger sweep](bench/paging/README.md) uses columnar ingestion and separates initial construction from timed updates. Its timings are independent of the 12-epoch smoke test above.
 
 ## What still limits scale
 
-The budget covers retained sealed payloads. Pins, input sorting, merge buffers, operator workspace, metadata and the OS file cache can take additional memory. A single 8 MiB chunk can still require an 8 MiB read for a tiny probe. Join and reduce tactics may pin many chunks together. The counters measure logical file sizes and reloads, including reads served by the OS cache.
+The worker budget covers retained sealed payloads. It excludes the frame directory, active pins, input sorting, merge buffers, operator workspace, metadata and the OS file cache. Reductions, half joins and overlapping compaction still load complete chunks. A broad join can touch most frames at once. A selectively read chunk checks the remaining frames only when they are accessed.
 
-The next experiment should bound the bytes per sealed chunk, keep a small searchable key directory in memory, and gather values from just the matching chunks. For wider types, a row limit alone leaves the byte size unpredictable. A host-visible error channel would let a supervisor restart the affected computation on scratch failure.
+The next storage work is to bound active reads during wide joins and merges. The current file-per-chunk layout also adds open and close costs when probes span many chunks. A host-visible error channel would let a supervisor restart the affected computation on scratch failure.

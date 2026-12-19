@@ -73,6 +73,7 @@ const INGEST: usize = 1 << 24;
 /// Same payload as [`CorgiContainer`](crate::runtime::container::CorgiContainer), and the two
 /// should eventually be ONE type: both hold times as a `ColTimes`, and they differ only in
 /// invariants (sorted+consolidated+shared here, raw+owned there).
+#[cfg_attr(feature = "chunk-paging", derive(Clone))]
 struct Inner<T, R> {
     /// Key column (corgi), aligned with `vals`/`times`/`diffs`, sorted by `(key, val, time)`.
     keys: Key,
@@ -616,7 +617,7 @@ impl<T, R> Default for CorgiChunker<T, R> {
 /// The frame only holds the declared key. For non-integer keys a resident
 /// hash vector leads the temporary comparison product, with real keys breaking
 /// ties. Merge, advance and settle permute both together without rehashing.
-#[cfg_attr(test, derive(Clone))]
+#[cfg_attr(any(test, feature = "chunk-paging"), derive(Clone))]
 pub(super) struct Key {
     pub data: Root,
     pub hashes: Option<Vec<i64>>,

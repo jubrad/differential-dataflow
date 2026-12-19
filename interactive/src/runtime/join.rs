@@ -177,7 +177,10 @@ impl<T: ColTime> CorgiJoinTactic<T> {
 impl<T: ColTime> JoinTactic<T, CBatch<T>, CBatch<T>, CorgiContainer<T, Diff>> for CorgiJoinTactic<T> {
     fn prep(&mut self, input0: Vec<CBatch<T>>, input1: Vec<CBatch<T>>, _fresh: Fresh, meet: T) -> Box<dyn Iterator<Item = CorgiContainer<T, Diff>>> {
         let floor: Vec<u64> = meet.join(&self.since).coordinates().collect();
-        Box::new(Unit { projection: Rc::clone(&self.projection), batches: [input0, input1], floor, cursor: None, found: None, next: 0, last_block: false, window: None })
+        Box::new(Unit {
+            #[cfg(feature = "chunk-paging")]
+            selection: None,
+            projection: Rc::clone(&self.projection), batches: [input0, input1], floor, cursor: None, found: None, next: 0, last_block: false, window: None })
     }
 }
 
@@ -185,6 +188,8 @@ impl<T: ColTime> JoinTactic<T, CBatch<T>, CBatch<T>, CorgiContainer<T, Diff>> fo
 struct Unit<T: ColTime> {
     projection: Rc<(Graph<NumOp>, Reads<3>)>,
     batches: [Vec<CBatch<T>>; 2],
+    #[cfg(feature = "chunk-paging")]
+    selection: Option<FrameSelection>,
     /// Every time is read as its join with this.
     floor: Vec<u64>,
     /// The input that gives the keys, and for each input and each chunk of it, the first row
@@ -586,6 +591,48 @@ impl<T: ColTime> Unit<T> {
     }
 }
 
+// A selection is fixed before the first window. Later evictions must not
+// renumber chunks or rows under a suspended join cursor. Full chunks use None.
+#[cfg(feature = "chunk-paging")]
+struct FrameSelection {
+    side: usize,
+    frames: Vec<Option<Vec<usize>>>,
+}
+
+#[cfg(feature = "chunk-paging")]
+impl<T: ColTime> Unit<T> {
+    fn inputs(&mut self) -> [Vec<CorgiChunk<T, Diff>>; 2] {
+        use differential_dataflow::trace::chunk::Chunk;
+        let chunks = |side: usize| self.batches[side].iter().flat_map(|b| &b.chunks);
+        let mut result = [Vec::new(), Vec::new()];
+        if self.cursor.is_none() {
+            let rows = [0, 1].map(|side| chunks(side).map(Chunk::len).sum::<usize>());
+            let side = usize::from(rows[1] > rows[0]);
+            let probe = 1 - side;
+            // Borrow sorted probe lanes. Hash collisions remain candidates
+            // for the exact comparison in advance, even across frame boundaries.
+            if chunks(side).any(TraceChunk::spilled) {
+                result[probe] = chunks_of(&self.batches[probe]);
+                let ids: Vec<_> = result[probe].iter().map(CorgiChunk::ids).collect();
+                let frames = chunks(side).map(|chunk| chunk.select_frames(&ids)).collect();
+                self.selection = Some(FrameSelection { side, frames });
+            }
+        }
+        let Some(selection) = &self.selection else {
+            return self.batches.each_ref().map(|b| chunks_of(b));
+        };
+        let side = selection.side;
+        if result[1 - side].is_empty() { result[1 - side] = chunks_of(&self.batches[1 - side]); }
+        for (chunk, indices) in chunks(side).zip(&selection.frames) {
+            match indices {
+                None => result[side].push(chunk.read()),
+                Some(indices) => chunk.read_frames(indices, &mut result[side]).expect("DDIR join frame read failed"),
+            }
+        }
+        result
+    }
+}
+
 impl<T: ColTime> Iterator for Unit<T> {
     type Item = CorgiContainer<T, Diff>;
 
@@ -598,6 +645,9 @@ impl<T: ColTime> Iterator for Unit<T> {
         }
         if self.batches.iter().any(|side| side.iter().all(|b| b.chunks.is_empty())) { return None; }
         // Search and gather share one pin per input until this call yields.
+        #[cfg(feature = "chunk-paging")]
+        let chunks = self.inputs();
+        #[cfg(not(feature = "chunk-paging"))]
         let chunks = self.batches.each_ref().map(|batches| chunks_of(batches));
         loop {
             if let Some(container) = self.pairs(&chunks) { return Some(container); }
@@ -692,5 +742,38 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[cfg(feature = "chunk-paging")]
+    #[test]
+    fn frame_pruning_preserves_collisions_retractions_and_yields() {
+        use crate::runtime::chunk::paging::Pager;
+        let dir = tempfile::tempdir().unwrap();
+        let pool = Pager::with_frame_bytes(dir.path(), 0, 128);
+        // The test build yields every seven pairs and advances through tiny
+        // windows. Compare both input orders, including deliberately colliding hashes.
+        for identifiers in ["integer", "hashed", "forged"] {
+            let mut rng = Rng(193);
+            let (small, _) = input(&mut rng, 1, 6, 5, identifiers);
+            let (large, _) = input(&mut rng, 3, 80, 12, identifiers);
+            let cold: Vec<_> = large.iter().map(|batch| {
+                let chunks = batch.chunks.iter().map(|c| pool.seal(c.read()).unwrap()).collect();
+                Rc::new(ChunkBatch::new(chunks))
+            }).collect();
+            for reverse in [false, true] {
+                let run = |dim: Vec<_>| {
+                    let shape = if identifiers == "integer" { Shape::Int } else { Shape::Prod(vec![Shape::Int, Shape::Int]) };
+                    let lambda = Lambda::new("let (k, a, b) = input in (k, (a, b))".into(), &corgi::Scope::default());
+                    let mut tactic = CorgiJoinTactic::new(&lambda, [shape, Shape::Int, Shape::Int], Time::minimum());
+                    let (a, b) = if reverse { (dim, small.clone()) } else { (small.clone(), dim) };
+                    let mut rows: Vec<_> = tactic.prep(a, b, Fresh::Input0, Time::minimum()).flat_map(|c| c.into_updates()).collect();
+                    differential_dataflow::consolidation::consolidate_updates(&mut rows);
+                    assert!(!rows.is_empty());
+                    rows
+                };
+                assert_eq!(run(cold.clone()), run(large.clone()));
+            }
+        }
+        assert!(pool.stats().reads > 0);
     }
 }
