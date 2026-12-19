@@ -1,6 +1,6 @@
 # DDIR
 
-[Language reference](LANGUAGE.md) · [Recipes](examples/recipes/README.md) · [Server command reference](server/README.md#server-command-reference)
+[Language reference](LANGUAGE.md) · [Recipes](examples/recipes/README.md) · [Server command reference](server/README.md#server-command-reference) · [Chunk paging experiment](CHUNK_PAGING.md)
 
 
 An interpreted language (and runtime) for computation over continually changing collections.

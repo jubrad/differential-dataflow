@@ -14,6 +14,10 @@
 //! Order: `(key, val)` by corgi structural order (over `Prod([keys, vals])`), then `time`
 //! by `Ord`. Any consistent total order is fine — correctness compares multisets, not DDIR's `Ord`.
 //!
+//! With the optional `chunk-paging` feature, [`TraceChunk`] is the trace's
+//! storage handle. Operators hold a resident [`CorgiChunk`] while they borrow
+//! its columns. See the paging module for ownership and eviction rules.
+//!
 //! Sorting and surveying use the same structural order, so a chunk merges in the order it was sorted.
 //! Times and diffs stay host-side in `ColTimes` and `Vec<R>`.
 //!
@@ -37,6 +41,18 @@ use super::EMPTY;
 use crate::runtime::col_times::{ColTime, ColTimes};
 
 use std::cmp::Ordering;
+
+#[cfg(feature = "chunk-paging")]
+pub mod paging;
+#[cfg(feature = "chunk-paging")]
+pub use paging::TraceChunk;
+#[cfg(not(feature = "chunk-paging"))]
+pub type TraceChunk<T> = CorgiChunk<T, i64>;
+
+#[cfg(not(feature = "chunk-paging"))]
+impl<T> CorgiChunk<T, i64> {
+    pub(crate) fn read(&self) -> Self { self.clone() }
+}
 
 /// The chunk size the merge and the advance emit, and the unit the fueled merger yields on.
 /// Larger than `VecChunk`'s 8192 to amortize corgi's per-chunk columnar set-up (each chunk
@@ -159,6 +175,26 @@ where
             h.gather_spans(&kvs.iter().collect::<Vec<_>>(), &tags, &vec![0; chunks.len()], Lens::Each(&lengths))
         };
         (kv, times, diffs)
+    }
+
+    fn combine(run: Vec<Self>) -> Self {
+        let mut h = Heap::new();
+        let (kv, times, diffs) = Self::concat(&mut h, &run);
+        Self::from_kv(&mut h, kv, times, diffs)
+    }
+
+    fn split(chunk: Self, m: usize) -> (Self, Self) {
+        let mut h = Heap::new();
+        let kv = chunk.kv(&mut h);
+        let n = chunk.len_();
+        let (mut lt, mut rt) = (ColTimes::new(), ColTimes::new());
+        lt.push_range(chunk.times(), 0, m);
+        rt.push_range(chunk.times(), m, n);
+        let part = h.gather_spans(&[&kv], &[0], &[0], Lens::All(m));
+        let l = Self::from_kv(&mut h, part, lt, chunk.diffs()[..m].to_vec());
+        let part = h.gather_spans(&[&kv], &[0], &[m], Lens::All(n - m));
+        let r = Self::from_kv(&mut h, part, rt, chunk.diffs()[m..].to_vec());
+        (l, r)
     }
 
     fn len_(&self) -> usize { self.0.times.len() }
@@ -409,25 +445,8 @@ where
             input,
             done,
             out,
-            |run| {
-                if run.len() == 1 { return run.into_iter().next().unwrap(); }
-                let mut h = Heap::new();
-                let (kv, times, diffs) = Self::concat(&mut h, &run);
-                Self::from_kv(&mut h, kv, times, diffs)
-            },
-            |chunk, m| {
-                let mut h = Heap::new();
-                let kv = chunk.kv(&mut h);
-                let n = chunk.len_();
-                let (mut lt, mut rt) = (ColTimes::new(), ColTimes::new());
-                lt.push_range(chunk.times(), 0, m);
-                rt.push_range(chunk.times(), m, n);
-                let part = h.gather_spans(&[&kv], &[0], &[0], Lens::All(m));
-                let l = Self::from_kv(&mut h, part, lt, chunk.diffs()[..m].to_vec());
-                let part = h.gather_spans(&[&kv], &[0], &[m], Lens::All(n - m));
-                let r = Self::from_kv(&mut h, part, rt, chunk.diffs()[m..].to_vec());
-                (l, r)
-            },
+            Self::combine,
+            Self::split,
             |chunk| chunk,
         );
     }
@@ -537,10 +556,9 @@ where
 /// Build a `ChunkBatch<CorgiChunk>` from corgi key/val COLUMNS directly (no transcode): sort +
 /// consolidate into one chunk, then `settle`. The column-native egress the reduce seals its
 /// output with (it gathers the shipped rows' columns and hands them here).
-pub(crate) fn columns_to_batch<T, R>(h: &mut Heap, keys: Handle, vals: Handle, times: ColTimes<T>, diffs: Vec<R>) -> ChunkBatch<CorgiChunk<T, R>>
+pub(crate) fn columns_to_batch<T>(h: &mut Heap, keys: Handle, vals: Handle, times: ColTimes<T>, diffs: Vec<i64>) -> ChunkBatch<TraceChunk<T>>
 where
     T: ColTime,
-    R: Semigroup + Clone + 'static,
 {
     let chunk = sort_consolidate(h, keys, vals, times, diffs);
     settle_one(chunk)
@@ -548,27 +566,26 @@ where
 
 /// Grade one chunk into a `ChunkBatch`.
 #[cfg(test)]
-pub(super) fn batch<T: ColTime, R: Semigroup + Clone + 'static>(keys: Root, vals: Root, times: ColTimes<T>, diffs: Vec<R>) -> ChunkBatch<CorgiChunk<T,R>> {
+pub(super) fn batch<T: ColTime>(keys: Root, vals: Root, times: ColTimes<T>, diffs: Vec<i64>) -> ChunkBatch<TraceChunk<T>> {
     settle_one(CorgiChunk::from_columns(keys, vals, times, diffs))
 }
 
 #[cfg(test)]
-pub(super) fn forced<T: ColTime>(keys: Key, vals: Root, times: ColTimes<T>, diffs: Vec<i64>) -> CorgiChunk<T,i64> {
+pub(super) fn forced<T: ColTime>(keys: Key, vals: Root, times: ColTimes<T>, diffs: Vec<i64>) -> TraceChunk<T> {
     let mut h = Heap::new();
     let k = keys.present(&mut h);
     let v = vals.import(&mut h);
-    sort_consolidate(&mut h, k, v, times, diffs)
+    TraceChunk::from(sort_consolidate(&mut h, k, v, times, diffs))
 }
 
-fn settle_one<T, R>(chunk: CorgiChunk<T, R>) -> ChunkBatch<CorgiChunk<T, R>>
+fn settle_one<T>(chunk: CorgiChunk<T, i64>) -> ChunkBatch<TraceChunk<T>>
 where
     T: ColTime,
-    R: Semigroup + Clone + 'static,
 {
     let mut input = VecDeque::new();
-    if chunk.len_() > 0 { input.push_back(chunk); }
+    if chunk.len_() > 0 { input.push_back(TraceChunk::from(chunk)); }
     let mut output = VecDeque::new();
-    CorgiChunk::settle(&mut input, true, &mut output);
+    TraceChunk::settle(&mut input, true, &mut output);
     ChunkBatch::new(output.into())
 }
 
@@ -587,7 +604,7 @@ pub(crate) struct CorgiChunker<T, R> {
     times: ColTimes<T>,
     diffs: Vec<R>,
     ready: VecDeque<CorgiChunk<T, R>>,
-    current: Option<CorgiChunk<T, R>>,
+    current: Option<TraceChunk<T>>,
 }
 
 impl<T, R> Default for CorgiChunker<T, R> {
@@ -763,15 +780,11 @@ where
     }
 }
 
-impl<T, R> timely::container::ContainerBuilder for CorgiChunker<T, R>
-where
-    T: ColTime,
-    R: Semigroup + Clone + 'static,
-{
-    type Container = CorgiChunk<T, R>;
+impl<T: ColTime> timely::container::ContainerBuilder for CorgiChunker<T, i64> {
+    type Container = TraceChunk<T>;
     // `extract` ships ready chunks, leaving the sub-`INGEST` remainder to accumulate further.
     fn extract(&mut self) -> Option<&mut Self::Container> {
-        self.current = self.ready.pop_front();
+        self.current = self.ready.pop_front().map(TraceChunk::from);
         self.current.as_mut()
     }
     // `finish` also flushes the remainder (called until it returns None).
@@ -925,7 +938,7 @@ mod test {
                 assert!(source.times.is_empty() && source.diffs.is_empty());
             }
             expected.retain(|_, diff| *diff != 0);
-            let result = builder.finish().unwrap();
+            let result = builder.finish().unwrap().read();
             let keys = lane(result.keys());
             let actual: BTreeMap<_, _> = (0..result.len_()).map(|i|
                 ((keys[i], result.times().get(i)), result.diffs()[i])).collect();

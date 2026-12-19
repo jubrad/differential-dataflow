@@ -27,7 +27,7 @@ use corgi::{Heap, publish};
 use crate::runtime::feed::Column;
 
 use crate::backend::Backend;
-use crate::runtime::chunk::{CorgiChunk, CorgiChunker};
+use crate::runtime::chunk::{TraceChunk, CorgiChunker};
 use crate::runtime::col_times::ColTime;
 use crate::runtime::container::CorgiContainer;
 use crate::runtime::exchange::CorgiPact;
@@ -43,7 +43,7 @@ use crate::scope_ir as st;
 /// The corgi container on dataflow edges, and the columnar trace — the shorthands the `Backend`
 /// methods below are written in terms of.
 type CC = CorgiContainer<Time, Diff>;
-type CTrace = differential_dataflow::trace::chunk::ChunkSpine<CorgiChunk<Time, Diff>>;
+type CTrace = differential_dataflow::trace::chunk::ChunkSpine<TraceChunk<Time>>;
 
 /// The compiled form of one `LinearOp`, at the shapes of the batches it reads, which install
 /// inferred. A chain compiles once, when the operator is built; every batch reuses the graph, and
@@ -218,7 +218,7 @@ fn step_back(t: &Time, out: &mut Antichain<Time>) {
 /// place, one lane-wise max; a container's rows may then coincide, which the arrange
 /// that reads them consolidates.
 fn chunk_containers<'s, T: ColTime>(
-    stream: timely::dataflow::Stream<'s, T, Vec<Span<T, std::rc::Rc<ChunkBatch<CorgiChunk<T, Diff>>>>>>,
+    stream: timely::dataflow::Stream<'s, T, Vec<Span<T, std::rc::Rc<ChunkBatch<TraceChunk<T>>>>>>,
     name: &str,
     since: T,
 ) -> Collection<'s, T, CorgiContainer<T, Diff>> {
@@ -231,6 +231,7 @@ fn chunk_containers<'s, T: ColTime>(
                     for batch in data.iter() {
                         let Some(payload) = batch.inner.clone() else { continue };
                         for ch in payload.chunks.iter().filter(|c| c.len() > 0) {
+                            let ch = ch.read();
                             let mut times = ch.times().clone();
                             if let Some(since) = &since {
                                 times.advance_by(since.borrow(), times.len());
@@ -437,7 +438,7 @@ pub(crate) type ExportTap = std::rc::Rc<std::cell::RefCell<Vec<<ExportTrace as d
 /// The updates in `batches`, one container per non-empty chunk. A chunk's key and value columns
 /// are shared with the container, not copied.
 pub(crate) fn batch_containers(batches: Vec<<ExportTrace as differential_dataflow::trace::TraceReader>::Batch>) -> Vec<CC> {
-    batches.iter().flat_map(|batch| batch.chunks.iter().filter(|c| c.len() > 0)).map(|ch| CorgiContainer {
+    batches.iter().flat_map(|batch| batch.chunks.iter().filter(|c| c.len() > 0)).map(|ch| ch.read()).map(|ch| CorgiContainer {
         keys: ch.keys().clone(),
         vals: ch.vals().clone(),
         times: ch.times().clone(),

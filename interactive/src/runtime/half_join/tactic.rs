@@ -247,8 +247,9 @@ fn data_time(run: &Run, width: usize) -> Field<'_> {
 }
 
 /// The chunks of some batches that hold rows, in order.
-fn chunks_of(batches: &[NativeBatch]) -> Vec<&CorgiChunk<Time, Diff>> {
-    batches.iter().flat_map(|batch| batch.chunks.iter()).filter(|chunk| !chunk.diffs().is_empty()).collect()
+fn chunks_of(batches: &[NativeBatch]) -> Vec<CorgiChunk<Time, Diff>> {
+    use differential_dataflow::trace::chunk::Chunk;
+    batches.iter().flat_map(|batch| batch.chunks.iter()).filter(|chunk| chunk.len() != 0).map(|chunk| chunk.read()).collect()
 }
 
 impl Unit {
@@ -352,7 +353,7 @@ impl Unit {
     }
 
     /// The current pass's next pairs, as a container; `None` when it has no more.
-    fn pairs(&mut self, chunks: &[&CorgiChunk<Time, Diff>]) -> Option<CC> {
+    fn pairs(&mut self, chunks: &[CorgiChunk<Time, Diff>]) -> Option<CC> {
         let (graph, reads, width) = &*self.projection;
         let width = *width;
         let [dk, d0, d1, dt] = &reads.columns;
@@ -380,7 +381,7 @@ impl Unit {
         loop {
             let (mut c, mut q, mut j) = pass.at;
             'chunks: while c < chunks.len() {
-                let chunk = chunks[c];
+                let chunk = &chunks[c];
                 let (lane, stored) = (chunk.ids(), chunk.times().raw_lanes());
                 assert!(stored.len() <= width, "half_join: a time wider than its scope");
                 // The pass's rows whose keys are within the chunk's bounds. With none, the chunk is not opened.

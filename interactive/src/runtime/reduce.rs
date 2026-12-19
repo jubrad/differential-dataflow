@@ -114,11 +114,11 @@ use corgi::{Root, Demand, Graph, NumOp, Shape, Handle, Heap};
 
 use crate::ir::{Diff, Reducer};
 use crate::lambda::compile_reduce;
-use crate::runtime::chunk::{colliding_keys, columns_to_batch, CorgiChunk};
+use crate::runtime::chunk::{colliding_keys, columns_to_batch, CorgiChunk, TraceChunk};
 use crate::runtime::col_times::{ColTime, ColTimes};
 use crate::runtime::search::matching_ranges;
 
-type CBatch<T> = Rc<ChunkBatch<CorgiChunk<T, Diff>>>;
+type CBatch<T> = Rc<ChunkBatch<TraceChunk<T>>>;
 
 /// A `(column, row)`. Unzip a batch of these references into source tags and row offsets for gather.
 type At = (usize, usize);
@@ -180,11 +180,11 @@ fn search<T: ColTime>(chunks: &[&CorgiChunk<T, Diff>], keys: &[i64]) -> Matches 
     }).collect()
 }
 
-fn chunks_of<T>(batches: &[CBatch<T>]) -> Vec<&CorgiChunk<T, Diff>>
+fn chunks_of<T>(batches: &[CBatch<T>]) -> Vec<CorgiChunk<T, Diff>>
 where
     T: ColTime,
 {
-    batches.iter().flat_map(|b| b.chunks.iter()).collect()
+    batches.iter().flat_map(|b| b.chunks.iter()).map(|chunk| chunk.read()).collect()
 }
 
 /// A retire's keys, ascending: those the novel batches touch, and the `changed` set the harness
@@ -861,10 +861,12 @@ impl<T: ColTime + Ord> ReduceTactic<T, CBatch<T>, CBatch<T>> for CorgiReduceTact
         let mut pend = Vec::new();
 
         let novel = chunks_of(&input_batches);
-        let mut ins = chunks_of(&source_batches);
+        let source = chunks_of(&source_batches);
+        let mut ins: Vec<_> = source.iter().collect();
         let prior = ins.len();
-        ins.extend(novel.iter().copied());
-        let outs = chunks_of(&output_batches);
+        ins.extend(novel.iter());
+        let output = chunks_of(&output_batches);
+        let outs: Vec<_> = output.iter().collect();
         let mut h = Heap::new();
         let whole: Vec<_> = ins.iter().map(|chunk| chunk.vals().import(&mut h)).collect();
         let (sort_cols, read_cols) = if self.reads.value == Demand::All {
@@ -891,7 +893,7 @@ impl<T: ColTime + Ord> ReduceTactic<T, CBatch<T>, CBatch<T>> for CorgiReduceTact
 
         let mut changed: Vec<i64> = owed.iter().map(|o| o.0).collect();
         changed.dedup();
-        let keys = retire_keys(&novel, &changed);
+        let keys = retire_keys(&retire.ins[prior..], &changed);
         let (in_found, out_found) = (search(&retire.ins, &keys), search(&retire.outs, &keys));
         let mut rows_held = vec![0; keys.len()];
         for (key, rows) in in_found.iter().flatten() { rows_held[*key] += rows.len(); }
@@ -1118,6 +1120,7 @@ mod tests {
                     let direct = drive(&mut direct, retires.iter().map(|(novel, upper)| (batch(novel, forged), upper.clone())).collect(), |batch: &CBatch<Time>| {
                         let mut rows = Netted::new();
                         for chunk in batch.chunks.iter() {
+                            let chunk = chunk.read();
                             let (keys, vals) = (rows_of(chunk.keys()), rows_of(chunk.vals()));
                             for i in 0..chunk.diffs().len() { *rows.entry((keys[i].clone(), vals[i].clone(), chunk.times().get(i))).or_insert(0) += chunk.diffs()[i]; }
                         }

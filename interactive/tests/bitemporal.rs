@@ -143,7 +143,25 @@ impl Fed {
 /// which every worker takes part in), and worker 0 compares. Returns the number of
 /// `(point, export)` checks made on worker 0.
 fn run(steps: Vec<Step>, workers: usize, shared: bool) -> usize {
-    let guards = timely::execute(timely::Config::process(workers), move |worker| {
+    run_with_budget(steps, workers, shared, None)
+}
+
+fn with_pager(_budget: Option<usize>, drive: impl FnOnce() -> usize) -> usize {
+    #[cfg(feature = "chunk-paging")]
+    if let Some(bytes) = _budget {
+        let pager = interactive::runtime::chunk::paging::Pager::new(std::env::temp_dir(), bytes);
+        let checks = pager.enter(drive);
+        let stats = pager.stats();
+        eprintln!("worker paging {stats:?}");
+        assert!(stats.resident <= bytes);
+        if bytes == 0 && checks > 0 { assert!(stats.writes > 0 && stats.reads > 0); }
+        return checks;
+    }
+    drive()
+}
+
+fn run_with_budget(steps: Vec<Step>, workers: usize, shared: bool, budget: Option<usize>) -> usize {
+    let guards = timely::execute(timely::Config::process(workers), move |worker| with_pager(budget, || {
         let text = if shared { PROGRAM.replace("let owners = input 1 : (int, int);", "let owners = (input 1 : (int, int)) + (input \"seed_owners\" : (int, int));") } else { PROGRAM.to_string() };
         let mut program = lower::lower_tree_at_width(parse::pipe::parse(&text), [], 2).unwrap();
         if shared { program.bind([("seed_owners", "seed::seed_owners")]).unwrap(); }
@@ -226,7 +244,7 @@ fn run(steps: Vec<Step>, workers: usize, shared: bool) -> usize {
             assert_eq!(server.trace_width("bank::balance"), Some(2));
         }
         checks
-    }).unwrap();
+    })).unwrap();
     let counts: Vec<_> = guards.join().into_iter().map(Result::unwrap).collect();
     counts[0]
 }
@@ -296,6 +314,18 @@ fn random_scenario(seed: u64, rounds: usize) -> Vec<Step> {
         if next(4) == 0 { e += 1; steps.push(Step::AdvanceEvent(1)); } else { s += 1; steps.push(Step::NextDay); }
     }
     steps
+}
+
+#[cfg(feature = "chunk-paging")]
+#[test]
+fn evicted_arrangements_match_the_oracle() {
+    for (workers, shared) in [(1, false), (2, true)] {
+        for steps in [hand_scenario(), random_scenario(0x5EED_2026_1028, 12)] {
+            let checks = run_with_budget(steps, workers, shared, Some(0));
+            eprintln!("{workers} workers, shared={shared}: {checks} checks with forced eviction");
+            assert!(checks > 0);
+        }
+    }
 }
 
 #[test]

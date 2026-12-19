@@ -23,7 +23,7 @@ use differential_dataflow::trace::chunk::ChunkBatch;
 
 use corgi::{Root, publish, Field, Heap};
 
-use crate::runtime::chunk::{present_key, CorgiChunk, Key};
+use crate::runtime::chunk::{present_key, TraceChunk, Key};
 use crate::runtime::col_times::ColTimes;
 use crate::runtime::container::CorgiContainer;
 use crate::ir::{Diff, Time};
@@ -35,7 +35,7 @@ pub(crate) use batcher::HalfJoinBatcher;
 pub(crate) use tactic::CorgiHalfJoinTactic;
 
 type CC = CorgiContainer<Time, Diff>;
-type NativeBatch = Rc<ChunkBatch<CorgiChunk<Time, Diff>>>;
+type NativeBatch = Rc<ChunkBatch<TraceChunk<Time>>>;
 
 /// A run of released updates, as the batcher hands them to the tactic: in the order the batcher
 /// held them, with keys as [`present_key`] presents them. One extraction releases several runs.

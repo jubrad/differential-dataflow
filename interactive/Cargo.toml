@@ -12,6 +12,9 @@ publish = false
 workspace = true
 
 [dependencies]
+tempfile = { version = "3", optional = true }
+bytemuck = { version = "1", optional = true }
+crc32fast = { version = "1", optional = true }
 columnar = { workspace = true }
 # The columnar kernels for the interpreted backend, pinned by git rev.
 corgi = { git = "https://github.com/frankmcsherry/WIP", rev = "257efe3ac041fe1ef47f731eb635994413a34ea8", features = ["serde"] }
@@ -25,4 +28,5 @@ timely = { workspace = true }
 diagnostics = { path = "../diagnostics" }
 
 [features]
+chunk-paging = ["dep:tempfile", "dep:bytemuck", "dep:crc32fast"]
 default = ["timely/getopts"]
